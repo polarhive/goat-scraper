@@ -3,10 +3,13 @@
 PESU Academy PDF Fetcher
 
 Interactive tool to fetch course PDFs from PESU Academy using the following workflow:
-1. Get course codes from /Academy/a/g/getSubjectsCode
-2. Get unit IDs for a course from /Academy/a/i/getCourse/[course_id]
-3. Get classes for a unit from /Academy/a/i/getCourseClasses/[unit_id]
-4. Download PDF from /Academy/s/studentProfilePESUAdmin
+1. Get semesters from /Academy/s/studentProfile/getStudentSemestersPESU
+2. Get course codes for each semester from /Academy/s/studentProfilePESUAdmin (actionType=38)
+3. Get unit IDs for a course from /Academy/s/studentProfilePESUAdmin (actionType=42)
+4. Get classes for a unit from /Academy/s/studentProfilePESUAdmin (actionType=43)
+5. Download PDF from /Academy/s/studentProfilePESUAdmin (actionType=60)
+
+The legacy /Academy/a/... admin endpoints now return 403 for student accounts.
 """
 
 import sys
@@ -18,7 +21,13 @@ import subprocess
 import shutil
 import getpass
 import tempfile
-from typing import Optional, Dict, List, Any, Tuple
+import time
+import contextlib
+import datetime
+import threading
+from urllib.parse import urlencode
+from typing import Any, cast
+from typing_extensions import override
 import re
 import requests
 from requests.adapters import HTTPAdapter
@@ -30,11 +39,27 @@ import hashlib
 from pypdf import PdfWriter
 from colorama import Fore, Style, init as colorama_init
 from tqdm import tqdm
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 
 # Initialize colorama for cross-platform colored output
 colorama_init(autoreset=True)
 
+
+def attr(element: Any, name: str, default: str = "") -> str:
+    """Read an HTML attribute as plain text.
+
+    BeautifulSoup returns ``None`` for a missing attribute and a list for
+    multi-valued ones (class, rel, ...), so every attribute read is funnelled
+    through here and always comes back as a string.
+    """
+    value: Any = element.get(name, default)
+    if value is None:
+        return default
+    if isinstance(value, (list, tuple)):
+        items = cast(list[Any], value)
+        return " ".join(str(item) for item in items)
+    return str(value)
 
 # ============================================================================
 # LOGGING SETUP
@@ -42,7 +67,7 @@ colorama_init(autoreset=True)
 
 
 def setup_logger(
-    name: str = "pdf_fetcher", log_file: Optional[Path] = None
+    name: str = "pdf_fetcher", log_file: Path | None = None
 ) -> logging.Logger:
     """Set up a logger with console and file output."""
     logger = logging.getLogger(name)
@@ -55,7 +80,7 @@ def setup_logger(
     console_handler = logging.StreamHandler()
 
     class ColoredFormatter(logging.Formatter):
-        COLORS = {
+        COLORS: dict[str, str] = {
             "DEBUG": Fore.CYAN,
             "INFO": Fore.GREEN,
             "WARNING": Fore.YELLOW,
@@ -63,7 +88,7 @@ def setup_logger(
             "CRITICAL": Fore.RED + Style.BRIGHT,
         }
 
-        ICONS = {
+        ICONS: dict[str, str] = {
             "DEBUG": "·",
             "INFO": "✓",
             "WARNING": "?",
@@ -71,7 +96,8 @@ def setup_logger(
             "CRITICAL": "✗",
         }
 
-        def format(self, record):
+        @override
+        def format(self, record: logging.LogRecord) -> str:
             # Make a copy to avoid modifying the original record
             log_record = logging.makeLogRecord(record.__dict__)
             levelname = log_record.levelname
@@ -118,7 +144,7 @@ def update_courses_index(base_dir: Path) -> None:
     index_file = base_dir / "index.json"
 
     # Find all course directories
-    course_dirs = []
+    course_dirs: list[str] = []
     if base_dir.exists():
         for entry in sorted(base_dir.iterdir()):
             if entry.is_dir() and entry.name.startswith("course"):
@@ -132,9 +158,9 @@ def update_courses_index(base_dir: Path) -> None:
                     course_dirs.append(entry.name)
 
     # Write the index file
-    index_data = {
+    index_data: dict[str, Any] = {
         "courses": course_dirs,
-        "updated_at": __import__("datetime").datetime.now().isoformat(),
+        "updated_at": datetime.datetime.now().isoformat(),
     }
 
     with open(index_file, "w", encoding="utf-8") as f:
@@ -181,13 +207,13 @@ def _should_keep_repaired_artifacts() -> bool:
     return _truthy_env("PDF_FETCHER_KEEP_REPAIRED", default="0")
 
 
-def _list_office_sources(unit_dir: Path) -> List[Path]:
+def _list_office_sources(unit_dir: Path) -> list[Path]:
     """List Office source docs in a unit directory.
 
     Excludes LibreOffice zip-repair artifacts (e.g. *_repaired.pptx).
     """
     office_exts = {".pptx", ".ppt", ".docx", ".doc", ".xlsx", ".xls"}
-    sources: List[Path] = []
+    sources: list[Path] = []
     try:
         for p in unit_dir.iterdir():
             if not p.is_file():
@@ -204,14 +230,14 @@ def _list_office_sources(unit_dir: Path) -> List[Path]:
 
 def _validate_and_retry_office_conversions(
     unit_dir: Path,
-) -> Tuple[int, int, List[str]]:
+) -> tuple[int, int, list[str]]:
     """Ensure each Office source has a corresponding non-empty PDF.
 
     Returns:
       (total_sources, converted_sources, missing_filenames)
     """
     sources = _list_office_sources(unit_dir)
-    missing: List[str] = []
+    missing: list[str] = []
     converted_ok = 0
 
     for src in sources:
@@ -240,9 +266,9 @@ def _validate_and_retry_office_conversions(
     return (len(sources), converted_ok, missing)
 
 
-def _unique_existing_pdfs(paths: List[Path]) -> List[Path]:
+def _unique_existing_pdfs(paths: list[Path]) -> list[Path]:
     """Return a de-duplicated list of valid PDFs, preserving the first-seen order."""
-    out: List[Path] = []
+    out: list[Path] = []
     seen: set[str] = set()
     for p in paths:
         try:
@@ -267,7 +293,7 @@ def _unique_existing_pdfs(paths: List[Path]) -> List[Path]:
     return out
 
 
-def convert_to_pdf(input_path: Path) -> Optional[Path]:
+def convert_to_pdf(input_path: Path) -> Path | None:
     """
     Convert Office documents (PPTX, DOCX, etc.) to PDF.
     Tries multiple methods in order of preference.
@@ -297,7 +323,7 @@ def convert_to_pdf(input_path: Path) -> Optional[Path]:
             return None
 
     # Method 1: Try soffice (LibreOffice) headless mode
-    soffice_paths: List[str] = []
+    soffice_paths: list[str] = []
     env_soffice = os.getenv("PDF_FETCHER_SOFFICE_PATH")
     if env_soffice:
         soffice_paths.append(env_soffice)
@@ -312,7 +338,7 @@ def convert_to_pdf(input_path: Path) -> Optional[Path]:
     )
 
     # De-duplicate while preserving order
-    seen = set()
+    seen: set[str] = set()
     soffice_paths = [p for p in soffice_paths if p and not (p in seen or seen.add(p))]
 
     # Track whether LibreOffice was available and capture stderr for diagnostics
@@ -400,7 +426,7 @@ def convert_to_pdf(input_path: Path) -> Optional[Path]:
                             f"    {Fore.YELLOW}?{Style.RESET_ALL} zip tool not found; cannot attempt zip repair"
                         )
                         continue
-                    repair_result = subprocess.run(
+                    _ = subprocess.run(
                         [
                             zip_exe,
                             "-FF",
@@ -427,7 +453,7 @@ def convert_to_pdf(input_path: Path) -> Optional[Path]:
                         ).resolve()
                         lo_profile_url = lo_profile_dir.as_uri()
                         try:
-                            retry_result = subprocess.run(
+                            _ = subprocess.run(
                                 [
                                     soffice,
                                     "--headless",
@@ -459,7 +485,7 @@ def convert_to_pdf(input_path: Path) -> Optional[Path]:
                         ):
                             # Normalize final name to the original stem.
                             try:
-                                repaired_pdf.replace(output_path)
+                                _ = repaired_pdf.replace(output_path)
                             except Exception:
                                 pass
                             if (
@@ -598,10 +624,10 @@ class PDFDownloadError(Exception):
 
 
 class PESUPDFFetcher:
-    BASE_URL = "https://www.pesuacademy.com/Academy"
+    BASE_URL: str = "https://www.pesuacademy.com/Academy"
 
     def __init__(self, username: str, password: str) -> None:
-        self.session = requests.Session()
+        self.session: requests.Session = requests.Session()
 
         # Configure retry strategy with exponential backoff
         retry_strategy = Retry(
@@ -634,13 +660,106 @@ class PESUPDFFetcher:
         )
 
         # Initialize curl_cffi session for complex downloads
-        self.curl_session = curl_requests.Session()
+        self.curl_session: curl_requests.Session = curl_requests.Session()
 
-        self.username = username
-        self.password = password
+        self.username: str = username
+        self.password: str = password
         # Track whether we have a valid authenticated session (cookie-based or validated)
-        self._authenticated = False
+        self._authenticated: bool = False
+        # CSRF token used by the student-side AJAX endpoints
+        self.csrf_token: str | None = None
+        # Semester (batch) list, fetched lazily once per session
+        self._semesters: list[dict[str, str]] | None = None
+        # Course list (enrolled + catalogue), fetched lazily once per session
+        self._subjects: list[dict[str, Any]] | None = None
+        # Whether the global catalogue could be read (False for student accounts)
+        self._catalogue_available: bool | None = None
+        # Where the catalogue came from: "server", "local" or None
+        self._catalogue_source: str | None = None
+        # The global course catalogue, stored on disk
+        self.catalogue_file: Path = Path("courses.json")
+        # The student's own courses, stored on disk
+        self.enrolled_file: Path = Path("my_courses.json")
         logger.debug(f"Initialized PDF fetcher for user: {username}")
+
+    @staticmethod
+    def _redact_cookies(cookies: dict[str, Any]) -> dict[str, str]:
+        """Mask cookie values so session tokens never reach the logs.
+
+        A logged JSESSIONID is a live credential: anyone holding it can act
+        as the logged-in student until it expires.
+        """
+        redacted: dict[str, str] = {}
+        for name, value in (cookies or {}).items():
+            text = str(value)
+            if len(text) <= 8:
+                redacted[name] = "***"
+            else:
+                redacted[name] = f"{text[:4]}...{text[-4:]}"
+        return redacted
+
+    @staticmethod
+    def _clean_id(value: Any) -> str:
+        """Strip the escaping PESU Academy adds to option/onclick ids."""
+        return (
+            str(value)
+            .strip()
+            .replace('\\"', "")
+            .replace("\\'", "")
+            .strip('"')
+            .strip("'")
+            .replace("\\", "")
+        )
+
+    def _ajax_headers(self) -> dict[str, str]:
+        """Return the headers PESU Academy expects on student-side AJAX calls."""
+        headers = {
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": f"{self.BASE_URL}/s/studentProfilePESU",
+        }
+        if self.csrf_token:
+            headers["X-CSRF-Token"] = self.csrf_token
+        return headers
+
+    def _capture_csrf_token(self, html_content: str) -> None:
+        """Read the CSRF token PESU Academy exposes for AJAX calls.
+
+        Looks for the token in the profile page's meta tags, hidden
+        ``_csrf`` inputs and inline JS assignments, then falls back to the
+        session cookie and finally to the token used for the login POST.
+        """
+        soup = BeautifulSoup(html_content, "html.parser")
+
+        for meta_name in ("csrf-token", "_csrf", "csrf"):
+            meta_csrf = soup.find("meta", {"name": meta_name})
+            if meta_csrf and meta_csrf.get("content"):
+                self.csrf_token = attr(meta_csrf, "content")
+                logger.debug(f"Captured CSRF token from meta tag '{meta_name}'")
+                return
+
+        csrf_input = soup.find("input", {"name": "_csrf"})
+        if csrf_input and csrf_input.get("value"):
+            self.csrf_token = attr(csrf_input, "value")
+            logger.debug("Captured CSRF token from profile form input")
+            return
+
+        match = re.search(
+            r"_csrf['\"]?\s*[:=]\s*['\"]([0-9a-fA-F-]{8,})['\"]", html_content
+        )
+        if match:
+            self.csrf_token = match.group(1)
+            logger.debug("Captured CSRF token from inline JS")
+            return
+
+        cookie_token = self.session.cookies.get(
+            "XSRF-TOKEN"
+        ) or self.session.cookies.get("CSRF-TOKEN")
+        if cookie_token:
+            self.csrf_token = cookie_token
+            logger.debug("Captured CSRF token from session cookie")
+            return
+
+        logger.debug("No CSRF token found on profile page; keeping previous token")
 
     def _extract_csrf_token(self, html_content: str) -> str:
         """Extract CSRF token from HTML content using multiple heuristics:
@@ -655,13 +774,13 @@ class PESUPDFFetcher:
         # 1) standard hidden input
         csrf_input = soup.find("input", {"name": "_csrf"})
         if csrf_input and csrf_input.get("value"):
-            return csrf_input.get("value")  # type: ignore
+            return attr(csrf_input, "value")
 
         # 2) meta tags
         for meta_name in ("_csrf", "csrf-token", "csrf"):
             m = soup.find("meta", {"name": meta_name})
             if m and m.get("content"):
-                return m.get("content")  # type: ignore
+                return attr(m, "content")
 
         # 3) JS inline assignment e.g. _csrf = 'uuid' or "_csrf":"uuid"
         m = re.search(
@@ -694,18 +813,16 @@ class PESUPDFFetcher:
                 f"Login page GET status={getattr(r0, 'status_code', None)} url={getattr(r0, 'url', None)}"
             )
             logger.debug(
-                f"Session cookies before login: {self.session.cookies.get_dict()}"
+                f"Session cookies before login: {self._redact_cookies(self.session.cookies.get_dict())}"
             )
 
             # Try multiple ways to obtain CSRF token (HTML > JS > cookie)
             try:
                 csrf_token = self._extract_csrf_token(r0.text)
-                csrf_source = "html"
             except AuthenticationError:
                 csrf_token = self.session.cookies.get(
                     "XSRF-TOKEN"
                 ) or self.session.cookies.get("CSRF-TOKEN")
-                csrf_source = "cookie" if csrf_token else None
 
             if not csrf_token:
                 raise AuthenticationError(
@@ -737,30 +854,22 @@ class PESUPDFFetcher:
                 f"Login POST status={getattr(resp, 'status_code', None)} url={getattr(resp, 'url', None)}"
             )
             cookies = self.session.cookies.get_dict()
-            logger.debug(f"Session cookies after login: {cookies}")
+            logger.debug(
+                f"Session cookies after login: {self._redact_cookies(cookies)}"
+            )
 
-            # If server set a session cookie, accept it as authentication proof (minimize extra requests)
-            if "JSESSIONID" in cookies or "SESSION" in cookies:
-                self._authenticated = True
-                logger.debug(
-                    "✓ Authentication successful (session cookie present — skipping additional validation)"
+            final_url = str(getattr(resp, "url", "") or "")
+
+            # PESU Academy redirects rejected credentials to ?authfailed=N.
+            # Check this before trusting cookies: the login page sets
+            # JSESSIONID for anonymous visitors too, so a session cookie alone
+            # proves nothing about the credentials.
+            if "authfailed" in final_url.lower():
+                raise AuthenticationError(
+                    "Authentication failed: invalid username or password"
                 )
-                return
 
-            # Otherwise, inspect the POST response body for hints that we are logged in
             body = (resp.text or "").lower()
-            if (
-                "studentprofile" in body
-                or "logout" in body
-                or "/a/0" in getattr(resp, "url", "")
-            ):
-                self._authenticated = True
-                logger.debug(
-                    "✓ Authentication successful (detected profile content in POST response)"
-                )
-                return
-
-            # Detect explicit failed login markers
             if (
                 "j_username" in body
                 or "j_spring_security_check" in body
@@ -770,17 +879,29 @@ class PESUPDFFetcher:
                     "Authentication failed: login page or error detected after POST"
                 )
 
+            # After a successful login the POST lands on the student profile
+            # page. Read the CSRF token from it: the student-side AJAX
+            # endpoints reject calls without it.
+            if "studentprofile" in body or "/a/0" in final_url:
+                self._capture_csrf_token(resp.text or "")
+                self._authenticated = True
+                logger.debug(
+                    "✓ Authentication successful (profile page reached after login)"
+                )
+                return
+
             # Ambiguous case: try https alternative once (if redirect to http), and only then validate profile to confirm
             try:
-                if getattr(resp, "url", "").startswith("http://"):
-                    alt = "https://" + resp.url.split("://", 1)[1]
+                if final_url.startswith("http://"):
+                    alt = "https://" + final_url.split("://", 1)[1]
                     alt_resp = self.session.get(alt, allow_redirects=True, timeout=15)
                     alt_body = (alt_resp.text or "").lower()
                     if alt_resp.status_code < 400 and (
                         "studentprofile" in alt_body
                         or "logout" in alt_body
-                        or "/a/0" in getattr(alt_resp, "url", "")
+                        or "/a/0" in str(getattr(alt_resp, "url", ""))
                     ):
+                        self._capture_csrf_token(alt_resp.text or "")
                         self._authenticated = True
                         logger.debug(
                             "✓ Authentication successful (https fallback detected profile)"
@@ -819,6 +940,7 @@ class PESUPDFFetcher:
                     or "logout" in app_body
                     or "/a/0" in getattr(profile_response, "url", "")
                 ):
+                    self._capture_csrf_token(profile_response.text or "")
                     self._authenticated = True
                     return
 
@@ -838,7 +960,9 @@ class PESUPDFFetcher:
             elif profile_response.status_code == 404:
                 # Sometimes servers return 404 for certain internal endpoints even when a session exists.
                 cookies = self.session.cookies.get_dict()
-                logger.debug(f"Profile returned 404; cookies={cookies}")
+                logger.debug(
+                    f"Profile returned 404; cookies={self._redact_cookies(cookies)}"
+                )
                 if "JSESSIONID" in cookies or "SESSION" in cookies:
                     logger.warning(
                         "Profile returned 404 but session cookie found; assuming authentication succeeded"
@@ -859,7 +983,7 @@ class PESUPDFFetcher:
         """Logout from PESU Academy."""
         try:
             logout_url = f"{self.BASE_URL}/logout"
-            self.session.get(logout_url, timeout=10)
+            _ = self.session.get(logout_url, timeout=10)
             # Clear authenticated state
             self._authenticated = False
             logger.debug("✓ Session terminated")
@@ -870,129 +994,464 @@ class PESUPDFFetcher:
         """Return whether this fetcher currently has a validated authenticated session."""
         return bool(self._authenticated)
 
+    @property
+    def catalogue_available(self) -> bool | None:
+        """Whether the global course catalogue could be read.
+
+        True when the catalogue was fetched from the server or read from the
+        local ``courses.json`` copy. False when neither worked, which leaves
+        only the enrolled courses. None when the catalogue was never
+        requested.
+        """
+        return self._catalogue_available
+
+    @property
+    def catalogue_source(self) -> str | None:
+        """Where the global course catalogue came from.
+
+        ``"server"`` when it was fetched from PESU Academy, ``"local"`` when
+        it was read from the ``courses.json`` copy on disk, and None when no
+        catalogue is available.
+        """
+        return self._catalogue_source
+
+    def save_course_lists(
+        self,
+        subjects: list[dict[str, Any]],
+        catalogue_file: Path | None = None,
+        enrolled_file: Path | None = None,
+    ) -> dict[str, Path]:
+        """Write the course lists to disk without destroying the catalogue.
+
+        ``courses.json`` holds the global course catalogue. It is only
+        rewritten when the catalogue was freshly fetched from the server;
+        otherwise the copy on disk is left untouched and the enrolled courses
+        are written to ``my_courses.json`` instead.
+
+        Args:
+            subjects: The merged course list.
+            catalogue_file: Where the global catalogue lives. Defaults to the
+                fetcher's ``catalogue_file``.
+            enrolled_file: Where the enrolled courses are written when the
+                catalogue is not refreshed. Defaults to the fetcher's
+                ``enrolled_file``.
+
+        Returns:
+            A mapping of label to the file that was written.
+        """
+        written: dict[str, Path] = {}
+        enrolled = [s for s in subjects if s.get("enrolled")]
+        catalogue_path = catalogue_file or self.catalogue_file
+        enrolled_path = enrolled_file or self.enrolled_file
+
+        if self._catalogue_source != "server":
+            # The catalogue on disk was not refreshed: keep it, store the
+            # enrolled courses separately.
+            if enrolled:
+                with open(enrolled_path, "w", encoding="utf-8") as f:
+                    json.dump(enrolled, f, indent=2, ensure_ascii=False)
+                written["enrolled"] = enrolled_path
+            return written
+
+        with open(catalogue_path, "w", encoding="utf-8") as f:
+            json.dump(subjects, f, indent=2, ensure_ascii=False)
+        written["catalogue"] = catalogue_path
+        return written
+
     # ========================================================================
     # STEP 1: Get Subject Codes
     # ========================================================================
 
-    def get_subjects_code(self) -> Optional[List[Dict[str, Any]]]:
+    def _catalogue_candidates(self) -> list[Path]:
+        """The places the local catalogue may live.
+
+        The catalogue is a repository artefact, so it is looked up next to
+        the script as well as in the working directory.
         """
-        Step 1: Get all available course codes.
-        Endpoint: /Academy/a/g/getSubjectsCode
-        Returns HTML <option> tags that need to be parsed.
+        candidates = [self.catalogue_file]
+        script_dir = Path(__file__).resolve().parent
+        beside_script = script_dir / self.catalogue_file.name
+        if beside_script not in candidates:
+            candidates.append(beside_script)
+        return candidates
+
+    def _get_local_catalogue(self) -> list[dict[str, Any]]:
+        """Read the global course catalogue from disk.
+
+        The catalogue endpoint answers 403 for student accounts, but a copy of
+        the catalogue is kept in ``courses.json``. Reading it keeps the full
+        course list available: course codes stay resolvable even though only
+        enrolled courses can actually be downloaded.
+
+        Returns:
+            The catalogue entries, or an empty list when the file is missing
+            or unreadable.
         """
+        path = None
+        for candidate in self._catalogue_candidates():
+            if candidate.exists():
+                path = candidate
+                break
+        if path is None:
+            return []
+
+        try:
+            data: Any = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            logger.debug(f"Could not read the local catalogue {path}: {e}")
+            return []
+
+        if isinstance(data, dict):
+            data = cast(dict[str, Any], data).get("courses", [])
+        if not isinstance(data, list):
+            return []
+
+        courses: list[dict[str, Any]] = []
+        for entry in cast(list[Any], data):
+            if not isinstance(entry, dict):
+                continue
+            fields = cast(dict[str, Any], entry)
+            course_id = str(fields.get("id", ""))
+            subject_code = str(fields.get("subjectCode", ""))
+            subject_name = str(fields.get("subjectName", ""))
+            if not course_id or not subject_code or not subject_name:
+                continue
+            courses.append(
+                {
+                    "id": course_id,
+                    "subjectCode": subject_code,
+                    "subjectName": subject_name,
+                }
+            )
+        return courses
+
+    def get_semesters(self) -> list[dict[str, str]]:
+        """
+        Step 1a: Get the semesters (batch classes) the logged-in student can see.
+        Endpoint: /Academy/s/studentProfile/getStudentSemestersPESU
+        Returns a list of {"id", "name"} dicts.
+        """
+        if self._semesters is not None:
+            return self._semesters
+
+        url = f"{self.BASE_URL}/s/studentProfile/getStudentSemestersPESU"
+        response = self.session.get(
+            url,
+            headers=self._ajax_headers(),
+            params={"_": int(time.time() * 1000)},
+            timeout=30,
+        )
+        response.raise_for_status()
+
+        soup = BeautifulSoup(response.text, "html.parser")
+        semesters: list[dict[str, str]] = []
+        for option in soup.find_all("option"):
+            semester_id = attr(option, "value")
+            semester_name = option.text.strip()
+            if semester_id and semester_name:
+                semesters.append(
+                    {"id": self._clean_id(semester_id), "name": semester_name}
+                )
+
+        self._semesters = semesters
+        logger.debug(f"Found {len(semesters)} semester(s)")
+        return semesters
+
+    def _get_legacy_subjects(self) -> list[dict[str, Any]]:
+        """Read the global course catalogue.
+
+        Returns the parsed courses, or an empty list when the endpoint is
+        unavailable (it returns 403 for student accounts).
+        """
+        url = f"{self.BASE_URL}/a/g/getSubjectsCode"
+        response = self.session.get(url, timeout=30)
+        response.raise_for_status()
+
+        soup = BeautifulSoup(response.text, "html.parser")
+        courses: list[dict[str, Any]] = []
+        for option in soup.find_all("option"):
+            course_id = attr(option, "value")
+            course_name = option.text.strip()
+            if not course_id or not course_name:
+                continue
+            subject_code = (
+                course_name.split("-")[0] if "-" in course_name else course_name
+            )
+            courses.append(
+                {
+                    "id": self._clean_id(course_id),
+                    "subjectCode": subject_code,
+                    "subjectName": course_name,
+                }
+            )
+        return courses
+
+    def _prepare_catalogue(
+        self,
+        enrolled: list[dict[str, Any]],
+        catalogue: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Keep the global course catalogue but move the student's own courses to the front.
+
+        The legacy endpoint still exposes every course PESU has ever offered,
+        which is what makes course codes resolvable for anyone using this
+        tool. The student-side endpoints only expose the logged-in student's
+        enrolled courses, so those are pulled out, marked and listed first
+        while the rest of the catalogue is preserved.
+
+        Args:
+            enrolled: Courses returned by the student-side endpoints. These
+                are always kept, even when the catalogue cannot be fetched.
+            catalogue: Global course list, or None when it was unavailable.
+
+        Returns:
+            The enrolled courses first (marked with ``enrolled: True``),
+            followed by the remaining catalogue entries.
+        """
+        merged: list[dict[str, Any]] = []
+        seen: set[str] = set()
+
+        if catalogue:
+            catalogue_by_id: dict[str, dict[str, Any]] = {
+                str(course.get("id")): course
+                for course in catalogue
+                if course.get("id")
+            }
+        else:
+            catalogue_by_id = {}
+
+        for course in enrolled:
+            course_id = str(course.get("id", ""))
+            if not course_id or course_id in seen:
+                continue
+            seen.add(course_id)
+            # Prefer the catalogue's canonical name when it has one.
+            entry = dict(catalogue_by_id.get(course_id, course))
+            entry.update(course)
+            entry["enrolled"] = True
+            merged.append(entry)
+
+        if catalogue:
+            for course in catalogue:
+                course_id = str(course.get("id", ""))
+                if not course_id or course_id in seen:
+                    continue
+                seen.add(course_id)
+                entry = dict(course)
+                entry["enrolled"] = False
+                merged.append(entry)
+
+        return merged
+
+    def get_subjects_code(self) -> list[dict[str, Any]] | None:
+        """
+        Step 1: Get the course codes visible to the logged-in student.
+        Endpoint: /Academy/s/studentProfilePESUAdmin (actionType=38), one call
+        per semester returned by get_semesters().
+
+        The student-side endpoints only expose enrolled courses, so the legacy
+        global catalogue is fetched as well and merged behind them. Keeping
+        the catalogue means course codes stay resolvable for everyone, while
+        the student's own courses are listed first and flagged with
+        ``enrolled: True``.
+
+        The result is cached for the lifetime of the fetcher, so the course
+        list and the catalogue are only fetched once per session.
+        """
+        if self._subjects is not None:
+            logger.debug("Reusing cached course list")
+            return self._subjects
+
         logger.debug("\n=== STEP 1: Fetching Subject Codes ===")
 
         try:
-            url = f"{self.BASE_URL}/a/g/getSubjectsCode"
-            response = self.session.get(url, timeout=30)
-            response.raise_for_status()
-
-            # Parse HTML options
-            soup = BeautifulSoup(response.text, "html.parser")
-            options = soup.find_all("option")
-
-            courses = []
-            for option in options:
-                course_id = option.get("value")
-                course_name = option.text.strip()
-
-                if course_id and course_name:
-                    # Clean the course ID - remove any quotes, escape characters, and backslashes
-                    course_id = str(course_id).strip()
-                    # Remove escaped quotes
-                    course_id = course_id.replace('\\"', "").replace("\\'", "")
-                    # Remove regular quotes
-                    course_id = course_id.strip('"').strip("'")
-                    # Remove any remaining backslashes
-                    course_id = course_id.replace("\\", "")
-
-                    # Extract subject code (before the dash if present)
-                    subject_code = (
-                        course_name.split("-")[0] if "-" in course_name else course_name
-                    )
-
-                    courses.append(
-                        {
-                            "id": course_id,
-                            "subjectCode": subject_code,
-                            "subjectName": course_name,
-                        }
-                    )
-
-            if courses:
-                logger.debug(f"✓ Found {len(courses)} courses")
-                return courses
-            else:
-                logger.warning("No courses found in response")
-                return None
-
+            semesters = self.get_semesters()
         except requests.RequestException as e:
-            logger.error(f"Network error fetching subjects: {e}")
-            logger.error(f"URL: {url}")
-            return None
-        except Exception as e:
-            logger.error(f"Error parsing subjects: {e}")
-            logger.error(f"URL: {url}")
-            return None
+            logger.error(f"Network error fetching semesters: {e}")
+            semesters = []
+
+        courses: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        url = f"{self.BASE_URL}/s/studentProfilePESUAdmin"
+
+        for semester in semesters:
+            try:
+                response = self.session.post(
+                    url,
+                    headers=self._ajax_headers(),
+                    data={
+                        "controllerMode": "6403",
+                        "actionType": "38",
+                        "id": semester["id"],
+                        "menuId": "5",
+                    },
+                    timeout=30,
+                )
+                response.raise_for_status()
+            except requests.RequestException as e:
+                logger.warning(
+                    f"Could not fetch courses for semester {semester['name']}: {e}"
+                )
+                continue
+
+            soup = BeautifulSoup(response.text, "html.parser")
+            for row in soup.find_all("tr", id=re.compile(r"^(sub)?rowWiseCourseContent_")):
+                onclick = attr(row, "onclick")
+                match = re.search(r"clickOnCourseContent\('([^']+)'", onclick)
+                course_id = (
+                    match.group(1)
+                    if match
+                    else str(attr(row, "id")).split("_")[-1]
+                )
+                cells = row.find_all("td")
+                if not course_id or len(cells) < 2:
+                    continue
+
+                code_parts = cells[0].get_text(" ", strip=True).split()
+                subject_title = cells[1].get_text(" ", strip=True)
+                if not code_parts or not subject_title:
+                    continue
+
+                course_id = self._clean_id(course_id)
+                if course_id in seen_ids:
+                    continue
+                seen_ids.add(course_id)
+
+                subject_code = code_parts[0].strip()
+                courses.append(
+                    {
+                        "id": course_id,
+                        "subjectCode": subject_code,
+                        "subjectName": f"{subject_code}-{subject_title}",
+                        "semesterId": semester["id"],
+                        "semesterName": semester["name"],
+                    }
+                )
+
+        logger.debug(f"✓ Found {len(courses)} enrolled course(s)")
+
+        # The global catalogue is admin-only these days, so it answers 403 for
+        # student accounts. Fall back to the copy kept in courses.json so the
+        # full course list stays available either way.
+        catalogue: list[dict[str, Any]] = []
+        catalogue_error = ""
+        try:
+            catalogue = self._get_legacy_subjects()
+            if catalogue:
+                logger.debug(
+                    f"✓ Found {len(catalogue)} courses in the global catalogue"
+                )
+            else:
+                # An anonymous request gets the login page back, which parses
+                # into an empty list.
+                catalogue_error = "empty response"
+        except requests.RequestException as e:
+            catalogue_error = str(e)
+            logger.debug(f"Global catalogue endpoint unavailable ({e})")
+
+        if not catalogue:
+            catalogue = self._get_local_catalogue()
+            if catalogue:
+                logger.info(
+                    f"✓ Using the local course catalogue ({len(catalogue)} courses from {self.catalogue_file})"
+                )
+                self._catalogue_available = True
+                self._catalogue_source = "local"
+            else:
+                logger.warning(
+                    f"Global catalogue unavailable ({catalogue_error}) and no local catalogue at {self.catalogue_file}; only the {len(courses)} enrolled courses are available."
+                )
+                self._catalogue_available = False
+                self._catalogue_source = None
+        else:
+            self._catalogue_available = True
+            self._catalogue_source = "server"
+
+        if catalogue:
+            merged = self._prepare_catalogue(courses, catalogue)
+            logger.debug(
+                f"✓ Returning {len(merged)} courses ({len(courses)} enrolled + {len(merged) - len(courses)} catalogue)"
+            )
+            self._subjects = merged
+            return merged
+
+        if courses:
+            self._subjects = self._prepare_catalogue(courses)
+            return self._subjects
+
+        logger.warning("No courses found in response")
+        return None
 
     # ========================================================================
     # STEP 2: Get Course Units
     # ========================================================================
 
-    def get_course_units(self, course_id: str) -> Optional[List[Dict[str, Any]]]:
+    def get_course_units(self, course_id: str) -> list[dict[str, Any]] | None:
         """
         Step 2: Get units for a specific course.
-        Endpoint: /Academy/a/i/getCourse/[course_id]
-        Returns HTML <option> tags that need to be parsed.
+        Endpoint: /Academy/s/studentProfilePESUAdmin (actionType=42)
         """
         logger.debug(f"\n=== STEP 2: Fetching Units for Course {course_id} ===")
 
+        url = f"{self.BASE_URL}/s/studentProfilePESUAdmin"
         try:
-            url = f"{self.BASE_URL}/a/i/getCourse/{course_id}"
-            response = self.session.get(url, timeout=30)
+            response = self.session.get(
+                url,
+                headers=self._ajax_headers(),
+                params={
+                    "controllerMode": "6403",
+                    "actionType": "42",
+                    "id": course_id,
+                    "menuId": "5",
+                },
+                timeout=30,
+            )
             response.raise_for_status()
 
-            # The response is JSON-encoded HTML string
-            html_content = (
-                response.json()
-                if response.headers.get("Content-Type", "").startswith(
-                    "application/json"
-                )
-                else response.text
+            soup = BeautifulSoup(response.text, "html.parser")
+
+            # The page records the content subtype used for later class calls.
+            subtype_input = soup.find("input", {"id": "subType"})
+            sub_type = (
+                str(subtype_input.get("value", "3"))
+                if subtype_input is not None
+                else "3"
             )
 
-            # Parse HTML options
-            soup = BeautifulSoup(html_content, "html.parser")
-            options = soup.find_all("option")
+            units: list[dict[str, Any]] = []
+            for element in soup.find_all(onclick=True):
+                onclick = attr(element, "onclick")
+                match = re.search(r"handleclassUnit\('([^']+)'\)", onclick)
+                if not match:
+                    continue
 
-            units = []
-            for option in options:
-                unit_id = option.get("value")
-                unit_name = option.text.strip()
+                unit_id = self._clean_id(match.group(1))
+                unit_name = attr(element, "title") or element.get_text(" ", strip=True)
+                unit_name = unit_name.strip()
+                if not unit_id or not unit_name:
+                    continue
+                if any(unit["id"] == unit_id for unit in units):
+                    continue
 
-                if unit_id and unit_name:
-                    # Clean the unit ID
-                    unit_id = (
-                        str(unit_id).strip().replace("\\", "").strip('"').strip("'")
-                    )
-
-                    # Extract unit number if present
-                    unit_number = (
-                        unit_name.split(":")[0].strip()
-                        if ":" in unit_name
-                        else unit_name
-                    )
-
-                    units.append(
-                        {"id": unit_id, "unit": unit_name, "unitNumber": unit_number}
-                    )
+                unit_number = (
+                    unit_name.split(":")[0].strip() if ":" in unit_name else unit_name
+                )
+                units.append(
+                    {
+                        "id": unit_id,
+                        "unit": unit_name,
+                        "unitNumber": unit_number,
+                        "subType": sub_type,
+                        "course_id": course_id,
+                    }
+                )
 
             if units:
                 logger.debug(f"✓ Found {len(units)} units")
                 return units
-            else:
-                logger.warning("No units found in response")
-                return None
+
+            logger.warning("No units found in student course content page")
+            return self._get_legacy_course_units(course_id)
 
         except requests.RequestException as e:
             logger.error(f"Network error fetching course units: {e}")
@@ -1005,93 +1464,325 @@ class PESUPDFFetcher:
             logger.error(f"URL: {url}")
             return None
 
+    def _get_legacy_course_units(
+        self, course_id: str
+    ) -> list[dict[str, Any]] | None:
+        """Fallback: read units from the legacy admin endpoint.
+
+        The endpoint returns HTML ``<option>`` tags, sometimes wrapped in a
+        JSON string. It answers 403 for student accounts.
+        """
+        url = f"{self.BASE_URL}/a/i/getCourse/{course_id}"
+        try:
+            response = self.session.get(url, timeout=30)
+            response.raise_for_status()
+        except requests.RequestException as e:
+            logger.debug(f"Legacy units endpoint unavailable: {e}")
+            return None
+
+        html_content = (
+            response.json()
+            if response.headers.get("Content-Type", "").startswith("application/json")
+            else response.text
+        )
+        soup = BeautifulSoup(html_content, "html.parser")
+
+        units: list[dict[str, Any]] = []
+        for option in soup.find_all("option"):
+            unit_id = attr(option, "value")
+            unit_name = option.text.strip()
+            if not unit_id or not unit_name:
+                continue
+            unit_id = self._clean_id(unit_id)
+            unit_number = (
+                unit_name.split(":")[0].strip() if ":" in unit_name else unit_name
+            )
+            units.append(
+                {
+                    "id": unit_id,
+                    "unit": unit_name,
+                    "unitNumber": unit_number,
+                    "subType": "3",
+                    "course_id": course_id,
+                }
+            )
+
+        logger.debug(f"✓ Found {len(units)} units (legacy endpoint)")
+        return units or None
+
     # ========================================================================
     # STEP 3: Get Unit Classes
     # ========================================================================
 
-    def get_unit_classes(self, unit_id: str) -> Optional[List[Dict[str, Any]]]:
+    def get_unit_classes(
+        self,
+        unit_id: str,
+        course_id: str | None = None,
+        sub_type: str = "3",
+    ) -> list[dict[str, Any]] | None:
         """
         Step 3: Get classes for a specific unit.
-        Endpoint: /Academy/a/i/getCourseClasses/[unit_id]
-        Returns HTML <option> tags that need to be parsed.
+        Endpoint: /Academy/s/studentProfilePESUAdmin (actionType=43)
+
+        Args:
+            unit_id: Course content id of the unit.
+            course_id: Course id, required by the student-side endpoint.
+            sub_type: Content subtype reported by get_course_units().
         """
         logger.debug(f"\n=== STEP 3: Fetching Classes for Unit {unit_id} ===")
 
-        try:
-            url = f"{self.BASE_URL}/a/i/getCourseClasses/{unit_id}"
-            response = self.session.get(url, timeout=30)
-            response.raise_for_status()
-
-            # The response is JSON-encoded HTML string
-            html_content = (
-                response.json()
-                if response.headers.get("Content-Type", "").startswith(
-                    "application/json"
+        url = f"{self.BASE_URL}/s/studentProfilePESUAdmin"
+        if course_id:
+            try:
+                response = self.session.get(
+                    url,
+                    headers=self._ajax_headers(),
+                    params={
+                        "controllerMode": "6403",
+                        "actionType": "43",
+                        "coursecontentid": unit_id,
+                        "selectedData": course_id,
+                        "subType": sub_type,
+                        "menuId": "5",
+                    },
+                    timeout=30,
                 )
-                else response.text
-            )
+                response.raise_for_status()
 
-            # Parse HTML options
-            soup = BeautifulSoup(html_content, "html.parser")
-            options = soup.find_all("option")
+                soup = BeautifulSoup(response.text, "html.parser")
+                classes: list[dict[str, Any]] = []
+                seen: set[tuple[str, str]] = set()
 
-            classes = []
-            for option in options:
-                class_id = option.get("value")
-                class_name = option.text.strip()
-
-                if class_id and class_name:
-                    # Clean the class ID
-                    class_id = (
-                        str(class_id).strip().replace("\\", "").strip('"').strip("'")
+                for row in soup.find_all("tr", onclick=True):
+                    onclick = attr(row, "onclick")
+                    match = re.search(
+                        r"handleclasscoursecontentunit\('([^']+)','([^']+)','([^']+)','([^']+)',\s*([^,\)]+)",
+                        onclick,
                     )
+                    if not match:
+                        continue
+
+                    class_id, subject_id, coursecontent_id, class_no, _ = (
+                        match.groups()
+                    )
+                    key = (class_id, class_no)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+
+                    title = row.find(class_="short-title")
+                    if title is not None and title.get("title"):
+                        class_name = attr(title, "title").strip()
+                    else:
+                        first_cell = row.find("td")
+                        class_name = (
+                            first_cell.get_text(" ", strip=True)
+                            if first_cell is not None
+                            else f"Class {class_no}"
+                        )
 
                     classes.append(
                         {
-                            "id": class_id,
-                            "className": class_name,
-                            "classType": "Lecture",  # Default since not provided
+                            "id": self._clean_id(class_id),
+                            "className": class_name or f"Class {class_no}",
+                            "classType": "Lecture",
+                            "coursecontentid": self._clean_id(coursecontent_id),
+                            "classno": self._clean_id(class_no),
+                            "subjectid": self._clean_id(subject_id),
+                            "subType": sub_type,
                         }
                     )
 
-            if classes:
-                logger.debug(f"✓ Found {len(classes)} classes")
-                return classes
-            else:
-                logger.warning("No classes found in response")
-                return None
+                if classes:
+                    logger.debug(f"✓ Found {len(classes)} classes")
+                    return classes
 
+                logger.warning("No classes found in student unit page")
+            except requests.RequestException as e:
+                logger.error(f"Network error fetching unit classes: {e}")
+                logger.error(f"Unit ID: {unit_id}")
+                logger.error(f"URL: {url}")
+            except Exception as e:
+                logger.error(f"Failed to parse unit classes: {e}")
+                logger.error(f"Unit ID: {unit_id}")
+                logger.error(f"URL: {url}")
+
+        return self._get_legacy_unit_classes(unit_id)
+
+    def _get_legacy_unit_classes(
+        self, unit_id: str
+    ) -> list[dict[str, Any]] | None:
+        """Fallback: read classes from the legacy admin endpoint.
+
+        The endpoint answers 403 for student accounts.
+        """
+        url = f"{self.BASE_URL}/a/i/getCourseClasses/{unit_id}"
+        try:
+            response = self.session.get(url, timeout=30)
+            response.raise_for_status()
         except requests.RequestException as e:
-            logger.error(f"Network error fetching unit classes: {e}")
-            logger.error(f"Unit ID: {unit_id}")
-            logger.error(f"URL: {url}")
+            logger.debug(f"Legacy classes endpoint unavailable: {e}")
             return None
-        except Exception as e:
-            logger.error(f"Failed to parse unit classes: {e}")
-            logger.error(f"Unit ID: {unit_id}")
-            logger.error(f"URL: {url}")
-            return None
+
+        html_content = (
+            response.json()
+            if response.headers.get("Content-Type", "").startswith("application/json")
+            else response.text
+        )
+        soup = BeautifulSoup(html_content, "html.parser")
+
+        classes: list[dict[str, Any]] = []
+        for option in soup.find_all("option"):
+            class_id = attr(option, "value")
+            class_name = option.text.strip()
+            if not class_id or not class_name:
+                continue
+            classes.append(
+                {
+                    "id": self._clean_id(class_id),
+                    "className": class_name,
+                    "classType": "Lecture",
+                    "subType": "3",
+                }
+            )
+
+        logger.debug(f"✓ Found {len(classes)} classes (legacy endpoint)")
+        return classes or None
 
     # ========================================================================
     # STEP 4: Download File (PDF, PPTX, DOCX, etc.)
     # ========================================================================
 
+    def _extract_download_links(self, html_content: str) -> list[dict[str, str]]:
+        """Find the file download links inside a class resource page.
+
+        Handles the click handlers PESU Academy has used over time:
+
+        - ``downloadcoursedocforstudent('ID')`` - current student-side links
+        - ``downloadcoursedoc('ID')`` - legacy document links
+        - ``loadIframe('/Academy/a/referenceMeterials/downloadslidecoursedoc/ID')``
+        - plain ``<a href>`` values pointing at reference materials
+
+        Args:
+            html_content: HTML of the resource page.
+
+        Returns:
+            A list of ``{"text", "href", "full_url"}`` dicts, de-duplicated
+            by URL while preserving order.
+        """
+        soup = BeautifulSoup(html_content, "html.parser")
+        download_links: list[dict[str, str]] = []
+
+        def absolute(download_url: str) -> str:
+            if download_url.startswith("/Academy"):
+                return f"https://www.pesuacademy.com{download_url}"
+            if download_url.startswith("http"):
+                return download_url
+            return f"{self.BASE_URL}/{download_url.lstrip('/')}"
+
+        # Search ALL elements with onclick attribute (not just <a> tags)
+        for element in soup.find_all(onclick=True):
+            onclick = attr(element, "onclick")
+            text = element.text.strip()
+
+            # Student-side document pattern,
+            # e.g. onclick="downloadcoursedocforstudent('ID')"
+            student_doc_match = re.search(
+                r"downloadcoursedocforstudent\('([^']+)'", onclick
+            )
+            if student_doc_match:
+                doc_id = student_doc_match.group(1)
+                download_url = f"/Academy/s/referenceMeterials/downloadcoursedoc/{doc_id}"
+                download_links.append(
+                    {
+                        "text": text or "Course Document",
+                        "href": download_url,
+                        "full_url": absolute(download_url),
+                    }
+                )
+                continue
+
+            # Legacy document pattern, e.g. onclick="downloadcoursedoc('ID')"
+            if "downloadcoursedoc" in onclick:
+                match = re.search(r"downloadcoursedoc\('([^']+)'", onclick)
+                if match:
+                    doc_id = match.group(1)
+                    download_url = (
+                        f"/Academy/s/referenceMeterials/downloadcoursedoc/{doc_id}"
+                    )
+                    download_links.append(
+                        {
+                            "text": text or "Course Document",
+                            "href": download_url,
+                            "full_url": absolute(download_url),
+                        }
+                    )
+                    continue
+
+            # onclick="loadIframe('/Academy/a/referenceMeterials/downloadslidecoursedoc/ID')"
+            if "downloadslidecoursedoc" in onclick:
+                match = re.search(r"loadIframe\('([^']+)'", onclick)
+                if match:
+                    download_url = match.group(1).split("#")[0]
+                    download_links.append(
+                        {
+                            "text": text or "Course Document",
+                            "href": download_url,
+                            "full_url": absolute(download_url),
+                        }
+                    )
+
+        # Also check <a> tags for href-based download links
+        for link in soup.find_all("a"):
+            href = attr(link, "href")
+            text = link.text.strip()
+
+            if "downloadslidecoursedoc" in href or "referenceMeterials" in href or (
+                "download" in href.lower()
+            ):
+                download_url = href.split("#")[0]
+                download_links.append(
+                    {
+                        "text": text or "Course Document",
+                        "href": download_url,
+                        "full_url": absolute(download_url),
+                    }
+                )
+
+        # Remove duplicates by URL while preserving order
+        seen_urls: set[str] = set()
+        unique_links: list[dict[str, str]] = []
+        for link in download_links:
+            if link["full_url"] not in seen_urls:
+                seen_urls.add(link["full_url"])
+                unique_links.append(link)
+
+        return unique_links
+
     def download_pdf(
         self,
         course_id: str,
         class_id: str,
-        output_path: Optional[Path] = None,
-        class_name: Optional[str] = None,
-        existing_summary: Optional[Dict] = None,
+        output_path: Path | None = None,
+        class_name: str | None = None,
+        existing_summary: dict[str, Any] | None = None,
         content_type_id: str = "2",
-    ) -> List[Dict]:
+        coursecontent_id: str | None = None,
+        class_no: str | None = None,
+        sub_type: str = "3",
+    ) -> list[Path | dict[str, Any]]:
         """
         Step 4: Download file(s) for a specific class (PDF, PPTX, DOCX, etc.).
-        Returns a list of successfully downloaded file paths.
+        Returns a list of the downloaded files: a path for a direct download
+        and a ``{"path", "sha256", ...}`` dict for a file that went through
+        the resource page.
         If multiple files are found, all are downloaded with meaningful names based on link text.
         Endpoint: /Academy/s/studentProfilePESUAdmin with specific parameters
 
         content_type_id: "2" for Slides, "3" for Notes
+        coursecontent_id / class_no / sub_type: metadata returned by
+        get_unit_classes(); the student-side endpoint needs it to resolve the
+        class.
         """
         logger.debug(f"\n=== STEP 4: Downloading File ===")
         logger.debug(f"Course ID: {course_id}, Class ID: {class_id}")
@@ -1105,9 +1796,16 @@ class PESUPDFFetcher:
                 "selectedData": course_id,
                 "id": content_type_id,
                 "unitid": class_id,
+                "coursecontentid": coursecontent_id,
+                "classno": class_no,
+                "subType": sub_type,
+                "menuId": "5",
             }
+            params = {key: value for key, value in params.items() if value is not None}
 
-            response = self.session.get(url, params=params, timeout=60)
+            response = self.session.get(
+                url, params=params, headers=self._ajax_headers(), timeout=60
+            )
             response.raise_for_status()
 
             # Check if response is actually a PDF or HTML
@@ -1119,7 +1817,7 @@ class PESUPDFFetcher:
                     output_path = Path(f"course_{course_id}_class_{class_id}.pdf")
 
                 with open(output_path, "wb") as f:
-                    f.write(response.content)
+                    _ = f.write(response.content)
 
                 file_size = output_path.stat().st_size
 
@@ -1137,117 +1835,11 @@ class PESUPDFFetcher:
             elif "text/html" in content_type:
                 # Parse HTML to find download links (PDF, PPTX, DOCX, etc.)
                 logger.debug("Response is HTML, parsing for download links...")
-                soup = BeautifulSoup(response.text, "html.parser")
-
-                # Look for links with onclick that call loadIframe, downloadslidecoursedoc, or downloadcoursedoc
-                download_links = []
-                import re
-
-                # Search ALL elements with onclick attribute (not just <a> tags)
-                for element in soup.find_all(onclick=True):
-                    onclick = element.get("onclick", "")
-                    text = element.text.strip()
-
-                    # Check for downloadcoursedoc pattern (e.g., onclick="downloadcoursedoc('ID')")
-                    if "downloadcoursedoc" in onclick:
-                        # Extract ID from downloadcoursedoc('ID') pattern
-                        match = re.search(r"downloadcoursedoc\('([^']+)'", onclick)
-                        if match:
-                            doc_id = match.group(1)
-                            download_url = f"/Academy/s/referenceMeterials/downloadcoursedoc/{doc_id}"
-                            full_url = f"https://www.pesuacademy.com{download_url}"
-
-                            download_links.append(
-                                {
-                                    "text": text or "Course Document",
-                                    "href": download_url,
-                                    "full_url": full_url,
-                                }
-                            )
-                            continue
-
-                    # Check onclick for downloadslidecoursedoc pattern
-                    if "downloadslidecoursedoc" in onclick:
-                        # Extract the URL from onclick="loadIframe('/Academy/a/referenceMeterials/downloadslidecoursedoc/ID')"
-                        match = re.search(r"loadIframe\('([^']+)'", onclick)
-                        if match:
-                            download_url = match.group(1)
-                            # Remove the #view parameters
-                            download_url = download_url.split("#")[0]
-
-                            # Build full URL - if it starts with /Academy, use base domain only
-                            if download_url.startswith("/Academy"):
-                                full_url = f"https://www.pesuacademy.com{download_url}"
-                            elif download_url.startswith("http"):
-                                full_url = download_url
-                            else:
-                                full_url = f"{self.BASE_URL}/{download_url.lstrip('/')}"
-
-                            download_links.append(
-                                {
-                                    "text": text or "Course Document",
-                                    "href": download_url,
-                                    "full_url": full_url,
-                                }
-                            )
-
-                # Also check <a> tags for href-based download links
-                for link in soup.find_all("a"):
-                    href = link.get("href", "")
-                    text = link.text.strip()
-
-                    # Check for direct href links to downloadslidecoursedoc
-                    if "downloadslidecoursedoc" in href:
-                        download_url = href
-                        download_url = download_url.split("#")[0]
-
-                        if download_url.startswith("/Academy"):
-                            full_url = f"https://www.pesuacademy.com{download_url}"
-                        elif download_url.startswith("http"):
-                            full_url = download_url
-                        else:
-                            full_url = f"{self.BASE_URL}/{download_url.lstrip('/')}"
-
-                        download_links.append(
-                            {
-                                "text": text or "Course Document",
-                                "href": download_url,
-                                "full_url": full_url,
-                            }
-                        )
-
-                    # Also check for any links with referenceMeterials or downloads
-                    elif "referenceMeterials" in href or "download" in href.lower():
-                        download_url = href
-                        download_url = download_url.split("#")[0]
-
-                        if download_url.startswith("/Academy"):
-                            full_url = f"https://www.pesuacademy.com{download_url}"
-                        elif download_url.startswith("http"):
-                            full_url = download_url
-                        else:
-                            full_url = f"{self.BASE_URL}/{download_url.lstrip('/')}"
-
-                        download_links.append(
-                            {
-                                "text": text or "Course Document",
-                                "href": download_url,
-                                "full_url": full_url,
-                            }
-                        )
+                download_links = self._extract_download_links(response.text)
 
                 if not download_links:
                     logger.debug("No download links found in the response")
                     return []
-
-                # Remove duplicates by URL while preserving order
-                seen_urls = set()
-                unique_links = []
-                for link in download_links:
-                    if link["full_url"] not in seen_urls:
-                        seen_urls.add(link["full_url"])
-                        unique_links.append(link)
-                download_links = unique_links
 
                 # Download ALL links (not just the first one)
                 if len(download_links) > 1:
@@ -1264,7 +1856,7 @@ class PESUPDFFetcher:
                         f"Found 1 download option: {download_links[0]['text']}"
                     )
 
-                downloaded_files = []
+                downloaded_files: list[Path | dict[str, Any]] = []
 
                 # Download each file
                 for link_idx, selected_link in enumerate(download_links):
@@ -1277,18 +1869,46 @@ class PESUPDFFetcher:
                     try:
                         # Use curl_cffi for complex downloads that may involve redirects
                         # Transfer cookies from requests session to curl_cffi session
-                        cookies_dict = self.session.cookies.get_dict()
+                        cookies_dict = {
+                            name: value
+                            for name, value in self.session.cookies.get_dict().items()
+                            if value is not None
+                        }
                         self.curl_session.cookies.update(cookies_dict)
                         
                         # Set headers similar to the curl command
+                        referer_params = {
+                            "url": "studentProfilePESUAdmin",
+                            "controllerMode": "6403",
+                            "actionType": "60",
+                            "selectedData": course_id,
+                            "id": content_type_id,
+                            "unitid": class_id,
+                            "coursecontentid": coursecontent_id,
+                            "classno": class_no,
+                            "subType": sub_type,
+                            "menuId": "5",
+                        }
+                        referer = (
+                            f"{self.BASE_URL}/s/studentProfilePESUAdmin?"
+                            + urlencode(
+                                {
+                                    key: value
+                                    for key, value in referer_params.items()
+                                    if value is not None
+                                }
+                            )
+                        )
                         headers = {
                             "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:149.0) Gecko/20100101 Firefox/149.0",
                             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                             "Accept-Language": "en-GB,en;q=0.9",
                             "Accept-Encoding": "gzip, deflate, br, zstd",
                             "Connection": "keep-alive",
-                            "Referer": "https://www.pesuacademy.com/Academy/s/studentProfilePESUAdmin?url=studentProfilePESUAdmin&controllerMode=6403&actionType=60&selectedData=" + course_id + "&id=2&unitid=" + class_id,
+                            "Referer": referer,
                         }
+                        if self.csrf_token:
+                            headers["X-CSRF-Token"] = self.csrf_token
                         
                         file_response = self.curl_session.get(
                             selected_link["full_url"],
@@ -1297,12 +1917,12 @@ class PESUPDFFetcher:
                             allow_redirects=True,
                         )
                         file_response.raise_for_status()
-                        
+
                         # Get the full content since curl_cffi doesn't support streaming
                         file_content = file_response.content
-                        
+
                         # Create an iterator from the content for compatibility
-                        def content_iterator():
+                        def iter_content() -> Iterator[bytes]:
                             chunk_size = 8192
                             for i in range(0, len(file_content), chunk_size):
                                 yield file_content[i:i + chunk_size]
@@ -1316,8 +1936,6 @@ class PESUPDFFetcher:
                     )
                     original_filename = None
                     if "filename=" in content_disposition:
-                        import re
-
                         # Try to extract filename from Content-Disposition
                         match = re.search(
                             r'filename[*]?=["\']?(?:UTF-8\'\')?([^"\';\n]+)',
@@ -1376,7 +1994,7 @@ class PESUPDFFetcher:
                     logger.debug(f"Detected file type: {extension}")
 
                     # Create content iterator from the downloaded content
-                    content_iterator = content_iterator()
+                    content_iterator = iter_content()
 
                     logger.debug(f"Detected file type: {extension}")
 
@@ -1402,7 +2020,6 @@ class PESUPDFFetcher:
                         if output_path:
                             # Extract numeric prefix like "05_"
                             stem = current_output_path.stem
-                            import re
 
                             match = re.match(r"^(\d+)_", stem)
                             if match:
@@ -1453,7 +2070,11 @@ class PESUPDFFetcher:
                             skipped = False
                             if existing_summary is not None:
                                 # Look up filename+sha in existing summary
-                                def _match_in_summary(summary, filename, sha):
+                                def _match_in_summary(
+                                    summary: dict[str, Any],
+                                    filename: str,
+                                    sha: str,
+                                ) -> bool:
                                     if not summary:
                                         return False
                                     for u in summary.get("units", []):
@@ -1504,7 +2125,7 @@ class PESUPDFFetcher:
 
                         with open(current_output_path, "wb") as f:
                             for chunk in content_iterator:
-                                f.write(chunk)
+                                _ = f.write(chunk)
 
                         file_size = current_output_path.stat().st_size
 
@@ -1540,8 +2161,7 @@ class PESUPDFFetcher:
                         else:
                             # For direct PDFs, compute PDF checksum (we won't write sidecars)
                             try:
-                                pdf_sha = compute_file_sha256(current_output_path)
-                                # pdf_sha will be stored in JSON later
+                                _ = compute_file_sha256(current_output_path)
                             except Exception as e:
                                 logger.warning(
                                     f"Failed to compute checksum for PDF {current_output_path.name}: {e}"
@@ -1591,7 +2211,7 @@ class PESUPDFFetcher:
 # ============================================================================
 
 
-def print_table(items: List[Dict[str, Any]], keys: List[str], title: str = "") -> None:
+def print_table(items: list[dict[str, Any]], keys: list[str], title: str = "") -> None:
     """Pretty print a list of dictionaries as a table."""
     if not items:
         print("No items to display")
@@ -1602,7 +2222,7 @@ def print_table(items: List[Dict[str, Any]], keys: List[str], title: str = "") -
         print("=" * len(title))
 
     # Calculate column widths
-    widths = {}
+    widths: dict[str, int] = {}
     for key in keys:
         widths[key] = len(key)
         for item in items:
@@ -1620,6 +2240,41 @@ def print_table(items: List[Dict[str, Any]], keys: List[str], title: str = "") -
         print(row)
 
     print()
+
+
+def slugify(name: str) -> str:
+    """Clean a display name into a filesystem-safe slug.
+
+    Strips any subject-code prefix (everything before the first "-"),
+    keeps only alphanumerics, spaces and hyphens, and collapses runs of
+    spaces/hyphens into single hyphens.
+    """
+    clean = name.split("-", 1)[-1].strip() if "-" in name else name
+    safe = "".join(c if c.isalnum() or c in (" ", "-") else "-" for c in clean).strip()
+    return "-".join(safe.split())
+
+
+def run_fzf(prompt: str, fzf_input: str, height: str = "40%") -> str | None:
+    """Run fzf with the given prompt and newline-joined input.
+
+    Returns the selected line, or None when fzf is missing, cancelled,
+    or returns no selection.
+    """
+    try:
+        result = subprocess.run(
+            ["fzf", f"--prompt={prompt}", f"--height={height}", "--reverse"],
+            input=fzf_input,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+        )
+    except FileNotFoundError:
+        logger.error("fzf not found. Please install fzf: brew install fzf")
+        return None
+    if result.returncode != 0:
+        return None
+    selected = result.stdout.strip()
+    return selected or None
 
 
 def sha_sidecar_path(path: Path) -> Path:
@@ -1641,7 +2296,7 @@ def compute_file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def read_sidecar_sha(path: Path) -> Optional[str]:
+def read_sidecar_sha(path: Path) -> str | None:
     """Read the sidecar SHA256 for a file if present."""
     side = sha_sidecar_path(path)
     if side.exists():
@@ -1652,15 +2307,15 @@ def read_sidecar_sha(path: Path) -> Optional[str]:
 def write_sidecar_sha(path: Path, sha_hex: str) -> None:
     """Write the sidecar SHA256 for a file."""
     side = sha_sidecar_path(path)
-    side.write_text(sha_hex)
+    _ = side.write_text(sha_hex)
 
 
-def compute_combined_sha(pdf_paths: List[Path]) -> str:
+def compute_combined_sha(pdf_paths: list[Path]) -> str:
     """Compute a combined SHA over a list of PDFs using their individual sidecars or file contents.
 
     The resulting SHA is stable for the same set & order of files.
     """
-    pieces: List[str] = []
+    pieces: list[str] = []
     for p in sorted(pdf_paths, key=lambda x: x.name):
         if p.suffix.lower() != ".pdf":
             continue
@@ -1673,7 +2328,7 @@ def compute_combined_sha(pdf_paths: List[Path]) -> str:
     return combined
 
 
-def merge_pdfs(pdf_files: List[Path], output_path: Path) -> bool:
+def merge_pdfs(pdf_files: list[Path], output_path: Path) -> bool:
     """Merge multiple PDF files into a single PDF. Skips non-PDF files.
 
     The function computes a combined SHA of the inputs; if an existing merged
@@ -1702,7 +2357,6 @@ def merge_pdfs(pdf_files: List[Path], output_path: Path) -> bool:
         # pypdf sometimes writes warnings directly to stderr (e.g. "Annotation sizes differ...").
         # Those messages are harmless but clutter the console.  Redirect stderr around the
         # append() calls so they are suppressed; we still log serious exceptions below.
-        import contextlib, io, os
         devnull = open(os.devnull, "w")
         try:
             for pdf_file in pdf_files:
@@ -1729,7 +2383,7 @@ def merge_pdfs(pdf_files: List[Path], output_path: Path) -> bool:
             return False
 
         with open(output_path, "wb") as f:
-            merger.write(f)
+            _ = merger.write(f)
 
         merger.close()
 
@@ -1759,7 +2413,7 @@ def generate_esa_pdf(
     """Generate ESA PDF by combining all 4 unit merged PDFs."""
     try:
         # Find all unit merged PDFs
-        merged_pdfs = []
+        merged_pdfs: list[tuple[int, Path]] = []
         for unit_num in range(1, 5):
             # Look for unit directories
             unit_dirs = list(course_dir.glob(f"unit_{unit_num}_*"))
@@ -1810,7 +2464,6 @@ def generate_esa_pdf(
 
         merger = PdfWriter()
         # silence pypdf annotation warnings here too
-        import contextlib, os
         devnull = open(os.devnull, "w")
         try:
             for unit_num, pdf_path in merged_pdfs:
@@ -1830,7 +2483,7 @@ def generate_esa_pdf(
             return False
 
         with open(esa_pdf_path, "wb") as f:
-            merger.write(f)
+            _ = merger.write(f)
 
         merger.close()
         print(f"{Fore.GREEN}✓{Style.RESET_ALL}")
@@ -1856,7 +2509,7 @@ def generate_esa_pdf(
 
 
 def write_course_markdown(
-    summary: Dict[str, Any],
+    summary: dict[str, Any],
     course_dir: Path,
     course_prefix: str,
     content_suffix: str = "",
@@ -1878,7 +2531,6 @@ def write_course_markdown(
 
     for unit in summary.get("units", []):
         unit_number = unit.get("unit_number")
-        unit_name = unit.get("unit_name", "")
 
         for cls in unit.get("classes", []):
             status = cls.get("status", "failed")
@@ -1886,12 +2538,12 @@ def write_course_markdown(
             class_name = cls.get("class_name", "Unknown class")
             lines.append(f"- {checkbox} Unit {unit_number}: {class_name}")
 
-            seen_files = set()
+            seen_files: set[str] = set()
             files = cls.get("files", [])
             for file_info in files:
                 if not isinstance(file_info, dict):
                     continue
-                filename = file_info.get("filename", "")
+                filename = str(cast(dict[str, Any], file_info).get("filename", ""))
                 if not filename or filename in seen_files:
                     continue
                 seen_files.add(filename)
@@ -1902,7 +2554,7 @@ def write_course_markdown(
 
     try:
         with open(markdown_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines).strip() + "\n")
+            _ = f.write("\n".join(lines).strip() + "\n")
     except Exception as e:
         logger.error(f"Failed to write markdown checklist: {e}")
 
@@ -1912,10 +2564,10 @@ def batch_download_all(
     course_id: str,
     course_name: str,
     course_dir: Path,
-    unit_filter: Optional[List[int]] = None,
-    class_filter: Optional[List[int]] = None,
+    unit_filter: list[int] | None = None,
+    class_filter: list[int] | None = None,
     skip_merge: bool = False,
-    max_workers: Optional[int] = None,
+    max_workers: int | None = None,
     content_type_id: str = "2",
     generate_markdown: bool = False,
 ) -> None:
@@ -1940,20 +2592,12 @@ def batch_download_all(
     )
 
     # Setup course-specific failure log using same naming as directory
-    import re
-
     subject_match = next(
         (s for s in fetcher.get_subjects_code() or [] if s["id"] == course_id), None
     )
     subject_code = subject_match["subjectCode"] if subject_match else course_id
 
-    clean_name = (
-        course_name.split("-", 1)[-1].strip() if "-" in course_name else course_name
-    )
-    safe_name = "".join(
-        c if c.isalnum() or c in (" ", "-") else "-" for c in clean_name
-    ).strip()
-    safe_name = "-".join(safe_name.split())
+    safe_name = slugify(course_name)
 
     course_prefix = f"{subject_code}-{safe_name}"
     course_log_file = course_dir / f"{course_prefix}{content_suffix}_failures.log"
@@ -2004,9 +2648,7 @@ def batch_download_all(
     total_failed = 0
 
     # Prepare summary data
-    import datetime
-
-    summary = {
+    summary: dict[str, Any] = {
         "course_id": course_id,
         "course_name": course_name,
         "download_date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -2025,7 +2667,11 @@ def batch_download_all(
         )
 
         # Get classes
-        classes = fetcher.get_unit_classes(unit_id)
+        classes = fetcher.get_unit_classes(
+            unit_id,
+            course_id=course_id,
+            sub_type=str(unit.get("subType", "3")),
+        )
         if not classes:
             print(f"  {Fore.YELLOW}⚠{Style.RESET_ALL} No classes found")
             summary["units"].append(
@@ -2062,8 +2708,8 @@ def batch_download_all(
         unit_dir.mkdir(exist_ok=True)
 
         # Track downloaded PDFs for this unit
-        unit_pdfs = []
-        unit_summary = {
+        unit_pdfs: list[Path] = []
+        unit_summary: dict[str, Any] = {
             "unit_number": unit_idx,
             "unit_id": unit_id,
             "unit_name": unit_name,
@@ -2089,7 +2735,9 @@ def batch_download_all(
             print(f"  Filtering: {len(classes_to_download)}/{len(classes)} classes")
 
         # Helper function for parallel downloads
-        def download_class(class_data: Tuple[int, Dict]) -> Tuple[Dict, List[Path]]:
+        def download_class(
+            class_data: tuple[int, dict[str, Any]]
+        ) -> tuple[dict[str, Any], list[Path | dict[str, Any]]]:
             """Download a single class and return class info and downloaded files."""
             class_idx, cls = class_data
             class_id = cls["id"]
@@ -2102,7 +2750,7 @@ def batch_download_all(
             padded_num = str(class_idx).zfill(2)  # 01, 02, 03, etc.
             output_path = unit_dir / f"{padded_num}_{safe_name}{content_suffix}.pdf"
 
-            class_info = {
+            class_info: dict[str, Any] = {
                 "class_number": class_idx,
                 "class_id": class_id,
                 "class_name": class_name,
@@ -2118,6 +2766,9 @@ def batch_download_all(
                 class_name,
                 existing_summary=existing_summary,
                 content_type_id=content_type_id,
+                coursecontent_id=cls.get("coursecontentid"),
+                class_no=cls.get("classno"),
+                sub_type=str(cls.get("subType", "3")),
             )
 
             return class_info, downloaded_files
@@ -2167,14 +2818,12 @@ def batch_download_all(
         logger.debug(f"Using convert_workers={conv_workers} for background conversions")
 
         conversion_executor = ThreadPoolExecutor(max_workers=conv_workers)
-        conversion_futures = []
-        import threading
-
+        conversion_futures: list[Future[Path | None]] = []
         class_lock = threading.Lock()
 
         def _convert_and_attach(
-            src_path: Path, cls_info: Dict[str, Any], orig_sha: Optional[str]
-        ):
+            src_path: Path, cls_info: dict[str, Any], orig_sha: str | None
+        ) -> Path | None:
             """Convert src_path to PDF and attach metadata to cls_info in a thread-safe way."""
             try:
                 # If PDF already exists (same stem), avoid re-conversion
@@ -2311,12 +2960,6 @@ def batch_download_all(
                                 f"    {Fore.GREEN}✓{Style.RESET_ALL} {class_name}{file_count_msg}"
                             )
                         else:
-                            # logger.error(
-                            #     f"FAILURE [batch_download]: Failed to download class"
-                            # )
-                            # logger.error(f"  Unit: {unit_name}")
-                            # logger.error(f"  Class: {class_name}")
-                            # logger.error(f"  Class ID: {class_info['class_id']}")
                             total_failed += 1
                             unit_summary["failed_files"] += 1
                             pbar.write(
@@ -2324,7 +2967,7 @@ def batch_download_all(
                             )
 
                         unit_summary["classes"].append(class_info)
-                        pbar.update(1)
+                        _ = pbar.update(1)
 
                         # Schedule non-blocking conversions for any non-PDF files that were just downloaded
                         for item in downloaded_files:
@@ -2351,14 +2994,14 @@ def batch_download_all(
                                     )
 
                     except Exception as e:
-                        idx, cls = future_to_class[future]
+                        idx, _ = future_to_class[future]
                         logger.error(f"Exception downloading class {idx}: {e}")
                         total_failed += 1
                         unit_summary["failed_files"] += 1
-                        pbar.update(1)
+                        _ = pbar.update(1)
 
         # Wait for background conversions to finish and collect converted PDFs
-        converted_pdfs: List[Path] = []
+        converted_pdfs: list[Path] = []
         if conversion_futures:
             converted_count = 0
             for fut in as_completed(conversion_futures):
@@ -2416,7 +3059,7 @@ def batch_download_all(
         ] + converted_pdfs
 
         # Add any PDFs that exist on disk for Office sources (covers retry conversions)
-        office_pdf_candidates: List[Path] = []
+        office_pdf_candidates: list[Path] = []
         try:
             for src in _list_office_sources(unit_dir):
                 office_pdf_candidates.append(src.with_suffix(".pdf"))
@@ -2462,7 +3105,8 @@ def batch_download_all(
             )
 
         # Sort classes by class_number to ensure proper order in JSON and merged PDF
-        unit_summary["classes"].sort(key=lambda x: x["class_number"])
+        sorted_classes = cast(list[dict[str, Any]], unit_summary["classes"])
+        sorted_classes.sort(key=lambda x: x["class_number"])
 
         summary["units"].append(unit_summary)
 
@@ -2508,13 +3152,13 @@ def batch_download_all(
 
 def interactive_mode(
     fetcher: PESUPDFFetcher,
-    course_code: Optional[str] = None,
-    unit_filter: Optional[List[int]] = None,
-    class_filter: Optional[List[int]] = None,
+    course_code: str | None = None,
+    unit_filter: list[int] | None = None,
+    class_filter: list[int] | None = None,
     list_units: bool = False,
     skip_merge: bool = False,
-    output_dir: Optional[str] = None,
-    max_workers: Optional[int] = None,
+    output_dir: str | None = None,
+    max_workers: int | None = None,
     generate_markdown: bool = False,
     content_type_id: str = "2",
 ) -> None:
@@ -2527,18 +3171,26 @@ def interactive_mode(
             print(f"\n{Fore.RED}✗{Style.RESET_ALL} Failed to fetch subjects. Exiting.")
             return
 
-        # Save all subjects to JSON file
-        subjects_file = Path("courses.json")
-        with open(subjects_file, "w", encoding="utf-8") as f:
-            json.dump(subjects, f, indent=2, ensure_ascii=False)
-        logger.info(f"✓ Saved all {len(subjects)} courses to {subjects_file}")
+        # Save the course lists. The global catalogue in courses.json is only
+        # rewritten when it was freshly fetched from the server; otherwise it
+        # is left alone and the enrolled courses go to my_courses.json.
+        written = fetcher.save_course_lists(subjects)
+        enrolled_count = sum(1 for subject in subjects if subject.get("enrolled"))
+        if "catalogue" in written:
+            logger.info(
+                f"✓ Saved {len(subjects)} courses to {written['catalogue']} ({enrolled_count} enrolled)"
+            )
+        elif "enrolled" in written:
+            logger.info(
+                f"✓ Saved {enrolled_count} enrolled courses to {written['enrolled']} (global catalogue in {fetcher.catalogue_file} left untouched)"
+            )
+        else:
+            logger.info("✓ No course lists to save")
 
         # If course_code provided via CLI flag, use it directly
         if course_code:
             # Check if it's a regex pattern (used internally when --pattern is passed)
             if course_code.startswith("PATTERN:"):
-                import re
-
                 pattern = course_code[8:]  # Remove "PATTERN:" prefix
                 try:
                     regex = re.compile(pattern, re.IGNORECASE)
@@ -2574,16 +3226,7 @@ def interactive_mode(
                         subject_code = match["subjectCode"]
 
                         # Create course directory
-                        clean_name = (
-                            course_name.split("-", 1)[-1].strip()
-                            if "-" in course_name
-                            else course_name
-                        )
-                        safe_name = "".join(
-                            c if c.isalnum() or c in (" ", "-") else "-"
-                            for c in clean_name
-                        ).strip()
-                        safe_name = "-".join(safe_name.split())
+                        safe_name = slugify(course_name)
 
                         base_dir_env = output_dir or os.getenv(
                             "BASE_DIR", "frontend/public/courses"
@@ -2627,9 +3270,17 @@ def interactive_mode(
                 print(
                     f"\n{Fore.RED}✗{Style.RESET_ALL} Course code '{course_code}' not found."
                 )
-                print(
-                    f"Hint: Use course ID or subject code (e.g., '20975' or 'UE23CS342AA3')"
-                )
+                if fetcher.catalogue_available is False:
+                    print(
+                        f"{Fore.YELLOW}⚠{Style.RESET_ALL} No course catalogue is available, so only the courses you are enrolled in can be resolved."
+                    )
+                    print(
+                        f"{Fore.YELLOW}⚠{Style.RESET_ALL} Run without -c to browse them, or restore {fetcher.catalogue_file}."
+                    )
+                else:
+                    print(
+                        f"Hint: Use course ID or subject code (e.g., '20975' or 'UE23CS342AA3')"
+                    )
                 return
             course_id = course_match["id"]
             course_name = course_match["subjectName"]
@@ -2640,97 +3291,25 @@ def interactive_mode(
             # Use fzf for fuzzy finding
             print(f"\nLaunching fzf to search through {len(subjects)} courses...")
 
-            try:
-                import subprocess
+            fzf_input = "\n".join(
+                [
+                    f"{s['id']} | {s['subjectCode']} | {s['subjectName']}{'  [enrolled]' if s.get('enrolled') else ''}"
+                    for s in subjects
+                ]
+            )
+            selected = run_fzf("Select course: ", fzf_input)
+            if not selected:
+                print("No course selected. Exiting.")
+                return
 
-                # Prepare fzf input with format: "ID | Code | Name"
-                fzf_input = "\n".join(
-                    [
-                        f"{s['id']} | {s['subjectCode']} | {s['subjectName']}"
-                        for s in subjects
-                    ]
-                )
-
-                # Run fzf
-                result = subprocess.run(
-                    ["fzf", "--prompt=Select course: ", "--height=40%", "--reverse"],
-                    input=fzf_input,
-                    text=True,
-                    encoding="utf-8",
-                    capture_output=True,
-                )
-
-                if result.returncode != 0:
-                    print("No course selected. Exiting.")
-                    return
-
-                # Extract course ID from selected line
-                selected = result.stdout.strip()
-                if not selected:
-                    print("No course selected. Exiting.")
-                    return
-
-                # Parse the selected line and extract course ID
-                parts = selected.split(" | ")
-                course_id = parts[0].strip()
-                course_name = " | ".join(parts[1:]) if len(parts) > 1 else selected
-                print(f"\n{Fore.GREEN}✓{Style.RESET_ALL} Selected: {course_name}")
-
-            except FileNotFoundError:
-                logger.error("fzf not found. Please install fzf: brew install fzf")
-                print("\nFalling back to manual search...")
-                print("Enter course ID or search term: ", end="")
-                search_term = input().strip()
-
-                if search_term.lower() == "q":
-                    print("Exiting...")
-                    return
-
-                if search_term.isdigit():
-                    course_id = search_term
-                    # Find the course name
-                    course_match = next(
-                        (s for s in subjects if s["id"] == course_id), None
-                    )
-                    course_name = (
-                        course_match["subjectName"]
-                        if course_match
-                        else f"Course {course_id}"
-                    )
-                else:
-                    # Fallback fuzzy search
-                    matches = [
-                        s
-                        for s in subjects
-                        if search_term.lower() in s.get("subjectName", "").lower()
-                    ]
-                    if not matches:
-                        print(
-                            f"\n{Fore.RED}✗{Style.RESET_ALL} No courses found matching '{search_term}'"
-                        )
-                        return
-                    if len(matches) == 1:
-                        course_id = matches[0]["id"]
-                        course_name = matches[0]["subjectName"]
-                        print(
-                            f"\n{Fore.GREEN}✓{Style.RESET_ALL} Selected: {course_name}"
-                        )
-                    else:
-                        print_table(
-                            matches[:20],
-                            ["id", "subjectCode", "subjectName"],
-                            f"Found {len(matches)} matches",
-                        )
-                        print("\nEnter course ID: ", end="")
-                        course_id = input().strip()
-                        course_match = next(
-                            (s for s in subjects if s["id"] == course_id), None
-                        )
-                        course_name = (
-                            course_match["subjectName"]
-                            if course_match
-                            else f"Course {course_id}"
-                        )
+            # Parse the selected line and extract course ID
+            parts = selected.split(" | ")
+            course_id = parts[0].strip()
+            course_name = " | ".join(parts[1:]) if len(parts) > 1 else selected
+            # Strip the "[enrolled]" marker added for the picker; it is a
+            # display aid and must not end up in directory names.
+            course_name = re.sub(r"\s*\[enrolled\]\s*$", "", course_name)
+            print(f"\n{Fore.GREEN}✓{Style.RESET_ALL} Selected: {course_name}")
 
         if course_id.lower() == "q":
             print("Exiting...")
@@ -2739,15 +3318,19 @@ def interactive_mode(
         # Create course directory with format: course{id}_{subjectCode-Course-Name}
         subject_match = next((s for s in subjects if s["id"] == course_id), None)
         subject_code = subject_match["subjectCode"] if subject_match else course_id
+        if subject_match:
+            # Prefer the authoritative name over the parsed picker line, which
+            # may carry display markers.
+            course_name = subject_match["subjectName"]
+            if not subject_match.get("enrolled"):
+                # The course is in the catalogue but not in the student's
+                # enrollment: PESU Academy only serves enrolled courses.
+                print(
+                    f"{Fore.YELLOW}⚠{Style.RESET_ALL} '{subject_code}' is not one of your enrolled courses. PESU Academy only serves enrolled courses, so this download will most likely come back empty."
+                )
 
         # Clean course name (remove subject code prefix if present)
-        clean_name = (
-            course_name.split("-", 1)[-1].strip() if "-" in course_name else course_name
-        )
-        safe_name = "".join(
-            c if c.isalnum() or c in (" ", "-") else "-" for c in clean_name
-        ).strip()
-        safe_name = "-".join(safe_name.split())  # Replace spaces with hyphens
+        safe_name = slugify(course_name)
 
         # If --list-units flag is set, just list units and exit
         if list_units:
@@ -2824,45 +3407,26 @@ def interactive_mode(
         # Use fzf for unit selection
         print(f"\nLaunching fzf to select unit...")
 
-        try:
-            import subprocess
+        fzf_input = "\n".join([f"{u['id']} | {u['unit']}" for u in units])
+        selected = run_fzf("Select unit: ", fzf_input)
+        if not selected:
+            print("No unit selected. Exiting.")
+            return
 
-            # Prepare fzf input
-            fzf_input = "\n".join([f"{u['id']} | {u['unit']}" for u in units])
-
-            result = subprocess.run(
-                ["fzf", "--prompt=Select unit: ", "--height=40%", "--reverse"],
-                input=fzf_input,
-                text=True,
-                encoding="utf-8",
-                capture_output=True,
-            )
-
-            if result.returncode != 0:
-                print("No unit selected. Exiting.")
-                return
-
-            selected = result.stdout.strip()
-            if not selected:
-                print("No unit selected. Exiting.")
-                return
-
-            unit_id = selected.split(" | ")[0].strip()
-            print(
-                f"\n✓ Selected unit: {selected.split(' | ')[1] if len(selected.split(' | ')) > 1 else unit_id}"
-            )
-
-        except FileNotFoundError:
-            # Fallback to manual input
-            print("\nEnter unit ID to continue (or 'q' to quit): ", end="")
-            unit_id = input().strip()
-
-            if unit_id.lower() == "q":
-                print("Exiting...")
-                return
+        unit_id = selected.split(" | ")[0].strip()
+        print(
+            f"\n✓ Selected unit: {selected.split(' | ')[1] if len(selected.split(' | ')) > 1 else unit_id}"
+        )
 
         # Step 3: Get unit classes
-        classes = fetcher.get_unit_classes(unit_id)
+        selected_unit = next((u for u in units if u["id"] == unit_id), None)
+        classes = fetcher.get_unit_classes(
+            unit_id,
+            course_id=course_id,
+            sub_type=str(selected_unit.get("subType", "3"))
+            if selected_unit
+            else "3",
+        )
         if not classes:
             print(
                 f"\n{Fore.RED}✗{Style.RESET_ALL} Failed to fetch classes for this unit. Exiting."
@@ -2886,42 +3450,16 @@ def interactive_mode(
         # Use fzf for class selection
         print(f"\nLaunching fzf to select class...")
 
-        try:
-            import subprocess
+        fzf_input = "\n".join([f"{c['id']} | {c['className']}" for c in classes])
+        selected = run_fzf("Select class: ", fzf_input)
+        if not selected:
+            print("No class selected. Exiting.")
+            return
 
-            # Prepare fzf input
-            fzf_input = "\n".join([f"{c['id']} | {c['className']}" for c in classes])
-
-            result = subprocess.run(
-                ["fzf", "--prompt=Select class: ", "--height=40%", "--reverse"],
-                input=fzf_input,
-                text=True,
-                encoding="utf-8",
-                capture_output=True,
-            )
-
-            if result.returncode != 0:
-                print("No class selected. Exiting.")
-                return
-
-            selected = result.stdout.strip()
-            if not selected:
-                print("No class selected. Exiting.")
-                return
-
-            class_id = selected.split(" | ")[0].strip()
-            print(
-                f"\n✓ Selected class: {selected.split(' | ')[1] if len(selected.split(' | ')) > 1 else class_id}"
-            )
-
-        except FileNotFoundError:
-            # Fallback to manual input
-            print("\nEnter class ID to download PDF (or 'q' to quit): ", end="")
-            class_id = input().strip()
-
-            if class_id.lower() == "q":
-                print("Exiting...")
-                return
+        class_id = selected.split(" | ")[0].strip()
+        print(
+            f"\n✓ Selected class: {selected.split(' | ')[1] if len(selected.split(' | ')) > 1 else class_id}"
+        )
 
         # Step 4: Download PDF
         print("\nEnter output filename (press Enter for default): ", end="")
@@ -2933,7 +3471,19 @@ def interactive_mode(
             # Default: save in course directory
             output_path = course_dir / f"class_{class_id}.pdf"
 
-        success = fetcher.download_pdf(course_id, class_id, output_path)
+        selected_class = next((c for c in classes if c["id"] == class_id), None)
+        success = fetcher.download_pdf(
+            course_id,
+            class_id,
+            output_path,
+            coursecontent_id=selected_class.get("coursecontentid")
+            if selected_class
+            else None,
+            class_no=selected_class.get("classno") if selected_class else None,
+            sub_type=str(selected_class.get("subType", "3"))
+            if selected_class
+            else "3",
+        )
 
         if success:
             print(
@@ -2977,68 +3527,68 @@ Examples:
   python main.py -c UE23CS343AB2 --no-merge
         """,
     )
-    parser.add_argument(
+    _ = parser.add_argument(
         "-c",
         "--course-code",
         action="append",
         type=str,
         help="Course code/ID to download directly (can be given multiple times to process several courses; skips interactive selection)",
     )
-    parser.add_argument(
+    _ = parser.add_argument(
         "-p",
         "--pattern",
         type=str,
         help="Regex pattern to match course codes (e.g., 'UE23CS3.*' or 'UE23CS341.*'). Downloads all matching courses.",
     )
-    parser.add_argument(
+    _ = parser.add_argument(
         "-u",
         "--units",
         type=str,
         help="Comma-separated unit numbers to download (e.g., '1,3,4' or '1-3'). Downloads all units if not specified.",
     )
-    parser.add_argument(
+    _ = parser.add_argument(
         "--class-range",
         type=str,
         help="Range of class numbers to download within each unit (e.g., '1-5' or '3,5,7')",
     )
-    parser.add_argument(
+    _ = parser.add_argument(
         "--list-units",
         action="store_true",
         help="List all units for the course without downloading",
     )
-    parser.add_argument(
+    _ = parser.add_argument(
         "--no-merge",
         action="store_true",
         help="Skip merging PDFs into a single file per unit",
     )
-    parser.add_argument(
+    _ = parser.add_argument(
         "-n",
         "--notes",
         action="store_true",
         help="Download Notes instead of Slides",
     )
-    parser.add_argument(
+    _ = parser.add_argument(
         "--update-index",
         action="store_true",
         help="Only update the courses index.json file (no download)",
     )
-    parser.add_argument(
+    _ = parser.add_argument(
         "--max-workers",
         type=int,
         help="Override concurrency for parallel downloads (overrides PDF_FETCHER_MAX_WORKERS env var).",
     )
-    parser.add_argument(
+    _ = parser.add_argument(
         "-m",
         "--markdown",
         action="store_true",
         help="Generate a markdown checklist file for each downloaded course.",
     )
-    parser.add_argument(
+    _ = parser.add_argument(
         "--verbose",
         action="store_true",
         help="Enable verbose logging (DEBUG) for detailed per-file messages",
     )
-    parser.add_argument(
+    _ = parser.add_argument(
         "-o",
         "--output",
         type=str,
@@ -3055,7 +3605,7 @@ Examples:
     if args.update_index:
         from dotenv import load_dotenv
 
-        load_dotenv()
+        _ = load_dotenv()
         base_dir_env = os.getenv("BASE_DIR", "frontend/public/courses")
         base_dir = Path(__file__).parent / base_dir_env
         if base_dir.exists():
@@ -3068,7 +3618,7 @@ Examples:
         return
 
     # Parse unit filter (e.g., "1,3,4" or "1-3")
-    unit_filter = None
+    unit_filter: list[int] | None = None
     if args.units:
         unit_filter = []
         for part in args.units.split(","):
@@ -3079,7 +3629,7 @@ Examples:
                 unit_filter.append(int(part))
 
     # Parse class filter (e.g., "1-5" or "3,5,7")
-    class_filter = None
+    class_filter: list[int] | None = None
     if args.class_range:
         class_filter = []
         for part in args.class_range.split(","):
@@ -3102,7 +3652,7 @@ Examples:
     try:
         from dotenv import load_dotenv
 
-        load_dotenv()
+        _ = load_dotenv()
 
         username = os.getenv("PESU_USERNAME")
         password = os.getenv("PESU_PASSWORD")
@@ -3133,7 +3683,7 @@ Examples:
         # Handle pattern flag by converting it to a special course_code format
         # Normalize course-code inputs: accept multiple -c flags or a single space/comma-separated string
         if args.course_code:
-            normalized_codes: List[str] = []
+            normalized_codes: list[str] = []
             for raw in args.course_code:
                 if not raw:
                     continue

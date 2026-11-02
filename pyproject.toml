@@ -1,7 +1,7 @@
 [project]
-name = "pdf-fetcher"
+name = "goat-scraper"
 version = "0.1.0"
-description = "PESU Academy PDF Fetcher - Download course materials automatically"
+description = "GOAT Scraper - Download PESU Academy course materials automatically"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -14,4 +14,5 @@ dependencies = [
     "uvicorn[standard]>=0.38.0",
     "fastapi>=0.123.5",
     "curl-cffi>=0.7.0",
+    "typing-extensions>=4.4",
 ]

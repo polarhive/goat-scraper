@@ -113,11 +113,19 @@ frontend/public/courses/
 
 The script uses the following PESU Academy API endpoints:
 
-1. `/Academy/a/g/getSubjectsCode` - Get all course codes
-2. `/Academy/a/i/getCourse/[course_id]` - Get units for a course
-3. `/Academy/a/i/getCourseClasses/[unit_id]` - Get classes in a unit
-4. `/Academy/s/studentProfilePESUAdmin` - Get PDF download links
-5. `/Academy/a/referenceMeterials/downloadslidecoursedoc/[id]` - Download PDF
+1. `/Academy/s/studentProfile/getStudentSemestersPESU` - Get the student's semesters
+2. `/Academy/s/studentProfilePESUAdmin?actionType=38` - Get enrolled courses per semester
+3. `/Academy/s/studentProfilePESUAdmin?actionType=42` - Get units for a course
+4. `/Academy/s/studentProfilePESUAdmin?actionType=43` - Get classes in a unit
+5. `/Academy/s/studentProfilePESUAdmin?actionType=60` - Get PDF download links
+6. `/Academy/s/referenceMeterials/downloadcoursedoc/[id]` - Download PDF
+
+All AJAX calls send the CSRF token and the student profile page as `Referer`.
+
+The enrolled courses are listed first in the picker and marked with `"enrolled": true`. They are written to `my_courses.json` (git-ignored); the catalogue in `courses.json` is only rewritten when it was freshly fetched
+from the server.
+
+Only enrolled courses can be downloaded. A course outside your enrollment resolves, but PESU Academy does not serve its files, so the download comes back empty.
 
 All data is saved to JSON files for reference.
 

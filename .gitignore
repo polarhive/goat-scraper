@@ -11,3 +11,4 @@
 .vercel
 frontend/public/courses/
 .env*.local
+my_courses.json
